@@ -1,0 +1,23 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.agents/
+.aws/
+.codex/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Generated video data and logs
+/faiss_index/
+/faiss_index_v2/
+/evaluation_results/
+*.log
+
+# Local snapshots
+/backup_v*/
+/final_backup/
