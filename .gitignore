@@ -21,3 +21,10 @@ __pycache__/
 # Local snapshots
 /backup_v*/
 /final_backup/
+
+.streamlit/secrets.toml
+
+test_groq.py
+
+/cloud_deploy/faiss_index_v2/
+.streamlit/secrets.toml
