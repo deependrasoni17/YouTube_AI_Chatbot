@@ -269,6 +269,18 @@ def invoke_with_rate_limit_retry(
 
         except Exception as e:
 
+            print(
+                "SUMMARY_RETRY_CAUGHT:",
+                type(e).__name__,
+                "status_code:",
+                getattr(e, "status_code", None),
+                "cause_type:",
+                type(e.__cause__).__name__ if e.__cause__ else "None",
+                "cause_status:",
+                getattr(e.__cause__, "status_code", None),
+                flush=True,
+            )
+
             # LangChain can wrap the underlying API exception.
             original_error = e.__cause__
 
