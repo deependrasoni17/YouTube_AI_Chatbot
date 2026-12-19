@@ -146,7 +146,16 @@ with st.sidebar:
                 or DEMO_VIDEOS.get(selected_demo, "")
             )
 
-            video_id = extract_video_id(video_input)
+            video_id = (
+                extract_video_id(video_input)
+                if video_input
+                else None
+            )
+
+            if not video_id and not transcript.strip():
+                raise ValueError(
+                    "Provide a YouTube URL or a manual transcript."
+                )
 
             with st.spinner("Processing video knowledge base..."):
 
@@ -252,12 +261,12 @@ with st.sidebar:
 
 st.subheader("Chat with your video")
 
-active_video = st.session_state.video_id is not None
+active_video = st.session_state.get("active_chain") is not None
 
 if not active_video:
     st.info(
-        "Enter a YouTube URL or select an available demo "
-        "from the sidebar, then click Process Video."
+        "Enter a YouTube URL, paste a transcript, "
+        "or provide both. Then click Process Video."
     )
 
 

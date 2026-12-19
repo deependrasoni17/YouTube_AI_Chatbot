@@ -210,9 +210,15 @@ rewrite_chain = rewrite_prompt | llm | parser
 # Step 7: Create dynamic RAG chain
 def create_chain(url, vector_store=None):
 
-    video_id = extract_video_id(url)
+    # Manual transcript can be used without a YouTube URL.
+    video_id = extract_video_id(url) if url else None
 
     if vector_store is None:
+        if not video_id:
+            raise ValueError(
+                "Provide a YouTube URL or a manual transcript."
+            )
+
         index_path = build_index(video_id)
 
         vector_store = FAISS.load_local(
@@ -279,7 +285,8 @@ def create_chain(url, vector_store=None):
 
         # Append citations only when an answer is available
         if (
-            full_answer.strip()
+            video_id
+            and full_answer.strip()
             and unavailable_message.lower()
             not in full_answer.lower()
         ):
