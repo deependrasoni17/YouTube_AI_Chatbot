@@ -1,48 +1,59 @@
-
+import time
 from functools import lru_cache
 
 import tiktoken
 from langchain_core.prompts import PromptTemplate
 
 
+# --------------------------------------------------
 # Step 1: Configuration
+# --------------------------------------------------
+
 MODEL_NAME = "openai/gpt-oss-20b"
 
 MAX_BATCH_TOKENS = 3500
 
 MAP_MAX_TOKENS = 2048
-
 REDUCE_MAX_TOKENS = 2048
-
 FINAL_MAX_TOKENS = 3072
 
 SUMMARY_TEMPERATURE = 0.1
 
+# Maximum retries after the original request.
+MAX_RATE_LIMIT_RETRIES = 3
+
+# Do not automatically wait longer than this
+# for any one retry.
+MAX_RETRY_WAIT_SECONDS = 60
+
+
+# --------------------------------------------------
 # Step 2: Initialize cloud-compatible tokenizer
+# --------------------------------------------------
+
 @lru_cache(maxsize=1)
 def get_tokenizer():
-
     return tiktoken.get_encoding("o200k_base")
 
 
-# Count tokens
 def count_tokens(text):
-
     tokenizer = get_tokenizer()
 
     return len(
         tokenizer.encode(
             text,
-            disallowed_special=()
+            disallowed_special=(),
         )
     )
 
 
+# --------------------------------------------------
 # Step 3: Create token-based batches
+# --------------------------------------------------
+
 def create_batches(texts, max_tokens=MAX_BATCH_TOKENS):
 
     batches = []
-
     current_batch = ""
 
     for text in texts:
@@ -53,7 +64,6 @@ def create_batches(texts, max_tokens=MAX_BATCH_TOKENS):
             continue
 
         if count_tokens(text) > max_tokens:
-
             raise ValueError(
                 "Individual text exceeds batch token limit."
             )
@@ -67,21 +77,21 @@ def create_batches(texts, max_tokens=MAX_BATCH_TOKENS):
         if count_tokens(candidate) > max_tokens:
 
             batches.append(current_batch)
-
             current_batch = text
 
         else:
-
             current_batch = candidate
 
     if current_batch:
-
         batches.append(current_batch)
 
     return batches
 
 
+# --------------------------------------------------
 # Step 4: Map prompt
+# --------------------------------------------------
+
 map_prompt = PromptTemplate.from_template("""
 You are a reliable video transcript summarization assistant.
 
@@ -114,7 +124,10 @@ Section summary:
 """)
 
 
+# --------------------------------------------------
 # Step 5: Intermediate reduce prompt
+# --------------------------------------------------
+
 reduce_prompt = PromptTemplate.from_template("""
 Combine the following section summaries into one
 concise and coherent summary.
@@ -146,7 +159,10 @@ Combined summary:
 """)
 
 
+# --------------------------------------------------
 # Step 6: Final summary prompt
+# --------------------------------------------------
+
 final_prompt = PromptTemplate.from_template("""
 You are a reliable YouTube video summarization assistant.
 
@@ -186,17 +202,18 @@ Final summary:
 """)
 
 
+# --------------------------------------------------
 # Step 7: Detect summarization requests
+# --------------------------------------------------
+
 def is_summary_request(question):
 
     question = question.lower().strip()
 
-    question = question.replace(
-        "summerize", "summarize"
-    ).replace(
-        "summery", "summary"
-    ).replace(
-        "summarise", "summarize"
+    question = (
+        question.replace("summerize", "summarize")
+        .replace("summery", "summary")
+        .replace("summarise", "summarize")
     )
 
     summary_commands = [
@@ -216,13 +233,11 @@ def is_summary_request(question):
         "main topics discussed",
         "video ka summary",
         "वीडियो का सारांश",
-        "पूरे वीडियो का सारांश"
+        "पूरे वीडियो का सारांश",
     ]
 
     return (
-        question.strip(" ?.!।") in {
-            "summary", "summarize"
-        }
+        question.strip(" ?.!।") in {"summary", "summarize"}
         or any(
             command in question
             for command in summary_commands
@@ -230,19 +245,116 @@ def is_summary_request(question):
     )
 
 
-# Step 8: Generate summary with truncation detection
+# --------------------------------------------------
+# Step 8: Retry temporary rate-limit errors
+# --------------------------------------------------
+
+def invoke_with_rate_limit_retry(
+    chain,
+    inputs,
+    max_retries=MAX_RATE_LIMIT_RETRIES,
+    max_wait_seconds=MAX_RETRY_WAIT_SECONDS,
+):
+    """
+    Retry HTTP 429 errors for the current batch.
+
+    max_retries is the number of retries after the first call.
+    Other errors are raised immediately.
+    """
+
+    for attempt in range(max_retries + 1):
+
+        try:
+            return chain.invoke(inputs)
+
+        except Exception as e:
+
+            # LangChain can wrap the underlying API exception.
+            original_error = e.__cause__
+
+            status_code = getattr(e, "status_code", None)
+
+            if status_code is None and original_error is not None:
+                status_code = getattr(
+                    original_error,
+                    "status_code",
+                    None,
+                )
+
+            # Retry only HTTP 429 rate-limit responses.
+            if status_code != 429:
+                raise
+
+            if attempt >= max_retries:
+                print(
+                    "SUMMARY_RATE_LIMIT: retries exhausted",
+                    flush=True,
+                )
+                raise
+
+            response = getattr(e, "response", None)
+
+            if response is None and original_error is not None:
+                response = getattr(
+                    original_error,
+                    "response",
+                    None,
+                )
+
+            headers = getattr(response, "headers", {}) or {}
+            retry_after = headers.get("retry-after")
+
+            try:
+                # Groq commonly returns this value in seconds.
+                wait_seconds = float(retry_after)
+
+            except (TypeError, ValueError):
+                # Bounded fallback when no numeric header is present.
+                wait_seconds = 10 * (2 ** attempt)
+
+            wait_seconds = max(1.0, wait_seconds)
+
+            # Do not silently wait for long quota reset periods.
+            if wait_seconds > max_wait_seconds:
+                print(
+                    "SUMMARY_RATE_LIMIT: required wait exceeds",
+                    max_wait_seconds,
+                    "seconds",
+                    flush=True,
+                )
+                raise
+
+            print(
+                "SUMMARY_RATE_LIMIT:",
+                "retrying in",
+                round(wait_seconds, 1),
+                "seconds;",
+                "retry",
+                attempt + 1,
+                "of",
+                max_retries,
+                flush=True,
+            )
+
+            time.sleep(wait_seconds)
+
+
+# --------------------------------------------------
+# Step 9: Generate summary with truncation detection
+# --------------------------------------------------
+
 def generate_summary(
     prompt,
     llm,
     text,
     question,
-    max_tokens
+    max_tokens,
 ):
 
     summary_chain = prompt | llm.bind(
         max_tokens=max_tokens,
         temperature=SUMMARY_TEMPERATURE,
-        reasoning_effort="low"
+        reasoning_effort="low",
     )
 
     instructions = [
@@ -251,19 +363,25 @@ def generate_summary(
             "Be significantly more concise. "
             "Prioritize the major topics and finish "
             "with a complete sentence."
-        )
+        ),
     ]
 
     for attempt, instruction in enumerate(
         instructions,
-        start=1
+        start=1,
     ):
 
-        response = summary_chain.invoke({
+        inputs = {
             "text": text,
             "question": question,
-            "instruction": instruction
-        })
+            "instruction": instruction,
+        }
+
+        # Retry the same batch if a temporary 429 occurs.
+        response = invoke_with_rate_limit_retry(
+            summary_chain,
+            inputs,
+        )
 
         finish_reason = response.response_metadata.get(
             "finish_reason"
@@ -274,22 +392,23 @@ def generate_summary(
         print(
             f"Attempt {attempt}: "
             f"finish_reason={finish_reason}, "
-            f"output_tokens={count_tokens(summary)}"
+            f"output_tokens={count_tokens(summary)}",
+            flush=True,
         )
 
         if not summary:
-
-            print("Warning: Empty summary. Retrying.")
-
+            print(
+                "Warning: Empty summary. Retrying.",
+                flush=True,
+            )
             continue
 
         if finish_reason == "length":
-
             print(
                 "Warning: Summary truncated. "
-                "Retrying with concise instructions."
+                "Retrying with concise instructions.",
+                flush=True,
             )
-
             continue
 
         return summary
@@ -300,12 +419,15 @@ def generate_summary(
     )
 
 
-# Step 9: Full-video Map-Reduce summarization
+# --------------------------------------------------
+# Step 10: Full-video map-reduce summarization
+# --------------------------------------------------
+
 def summarize_video(vector_store, llm, question):
 
     texts = []
 
-    # Extract documents in original transcript order
+    # Extract documents in original transcript order.
     for _, doc_id in sorted(
         vector_store.index_to_docstore_id.items()
     ):
@@ -313,26 +435,32 @@ def summarize_video(vector_store, llm, question):
         doc = vector_store.docstore.search(doc_id)
 
         if hasattr(doc, "page_content"):
-
             texts.append(doc.page_content)
 
     if not texts:
-
-        raise ValueError("No transcript chunks found.")
+        raise ValueError(
+            "No transcript chunks found."
+        )
 
     print(
         "Total chunks for summarization:",
-        len(texts)
+        len(texts),
+        flush=True,
     )
 
-    # Create token-based batches
+    # Create token-based batches.
     batches = create_batches(texts)
 
     if not batches:
+        raise ValueError(
+            "No valid summary batches found."
+        )
 
-        raise ValueError("No valid summary batches found.")
-
-    print("Total summary batches:", len(batches))
+    print(
+        "Total summary batches:",
+        len(batches),
+        flush=True,
+    )
 
     # Map stage
     summaries = []
@@ -340,7 +468,8 @@ def summarize_video(vector_store, llm, question):
     for i, batch in enumerate(batches, start=1):
 
         print(
-            f"\nSummarizing batch {i}/{len(batches)}"
+            f"\nSummarizing batch {i}/{len(batches)}",
+            flush=True,
         )
 
         summary = generate_summary(
@@ -348,7 +477,7 @@ def summarize_video(vector_store, llm, question):
             llm=llm,
             text=batch,
             question=question,
-            max_tokens=MAP_MAX_TOKENS
+            max_tokens=MAP_MAX_TOKENS,
         )
 
         summaries.append(summary)
@@ -360,24 +489,27 @@ def summarize_video(vector_store, llm, question):
         "\n\n".join(summaries)
     ) > MAX_BATCH_TOKENS:
 
-        print(f"\nReduce round {round_number}")
+        print(
+            f"\nReduce round {round_number}",
+            flush=True,
+        )
 
         previous_tokens = count_tokens(
             "\n\n".join(summaries)
         )
 
         summary_batches = create_batches(summaries)
-
         reduced_summaries = []
 
         for i, batch in enumerate(
             summary_batches,
-            start=1
+            start=1,
         ):
 
             print(
                 f"Reducing batch "
-                f"{i}/{len(summary_batches)}"
+                f"{i}/{len(summary_batches)}",
+                flush=True,
             )
 
             reduced_summary = generate_summary(
@@ -385,28 +517,29 @@ def summarize_video(vector_store, llm, question):
                 llm=llm,
                 text=batch,
                 question=question,
-                max_tokens=REDUCE_MAX_TOKENS
+                max_tokens=REDUCE_MAX_TOKENS,
             )
 
             reduced_summaries.append(reduced_summary)
 
-        # Verify reduction progress
         reduced_tokens = count_tokens(
             "\n\n".join(reduced_summaries)
         )
 
+        # Stop if the reduce step is not shrinking the input.
         if reduced_tokens >= previous_tokens:
-
             raise RuntimeError(
                 "Summary reduction is not progressing."
             )
 
         summaries = reduced_summaries
-
         round_number += 1
 
     # Final summary stage
-    print("\nGenerating final structured summary...")
+    print(
+        "\nGenerating final structured summary...",
+        flush=True,
+    )
 
     combined_text = "\n\n".join(summaries)
 
@@ -415,14 +548,18 @@ def summarize_video(vector_store, llm, question):
         llm=llm,
         text=combined_text,
         question=question,
-        max_tokens=FINAL_MAX_TOKENS
+        max_tokens=FINAL_MAX_TOKENS,
     )
 
-    print("\nFull-video summarization completed.")
+    print(
+        "\nFull-video summarization completed.",
+        flush=True,
+    )
 
     print(
         "Final summary tokens:",
-        count_tokens(final_summary)
+        count_tokens(final_summary),
+        flush=True,
     )
 
     return final_summary
